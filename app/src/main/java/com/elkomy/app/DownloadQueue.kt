@@ -18,6 +18,11 @@ import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.provider.MediaStore
+import android.webkit.JavascriptInterface
+import android.webkit.RenderProcessGoneDetail
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import android.webkit.MimeTypeMap
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
@@ -34,6 +39,8 @@ import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicLongArray
@@ -338,14 +345,100 @@ object DownloadQueue {
     fun setLink(id: Long, u: String) { items.firstOrNull { it.id == id }?.newUrl = u }
     fun refreshFail(id: Long, m: String) { items.firstOrNull { it.id == id }?.refreshErr = m }
 
-    /** بيطلب من الصفحة تجدّد الرابط (debrid) وبيستنى الرد لحد 3 دقايق */
+    // ---------- تجديد الرابط من الأصل: شغّال حتى لو التطبيق مقفول ----------
+    private val mainH = Handler(Looper.getMainLooper())
+    private val hwLock = Any()
+    @Volatile private var hw: WebView? = null
+    private val hwKill = Runnable { try { hw?.destroy() } catch (_: Throwable) {}; hw = null }
+
+    /** جسر خفيف للصفحة المخفية: اللي يهم التجديد بس (setLink / refreshFail) */
+    private class HeadlessBridge {
+        @JavascriptInterface fun setLink(id: Long, url: String) { DownloadQueue.setLink(id, url) }
+        @JavascriptInterface fun refreshFail(id: Long, msg: String) { DownloadQueue.refreshFail(id, msg) }
+        @JavascriptInterface fun appVersion(): Int = BuildConfig.VERSION_CODE
+        @JavascriptInterface fun dlActive(): Int = DownloadQueue.activeCount()
+    }
+
+    private fun serverUrl(): String {
+        val b = BuildConfig.SERVER_URL
+        if (b.startsWith("http") && !b.contains("CHANGE-ME")) return b
+        return app?.getSharedPreferences("cfg", Context.MODE_PRIVATE)?.getString("url", "") ?: ""
+    }
+
+    private fun evalWait(w: WebView, code: String, ms: Long): String? {
+        val latch = CountDownLatch(1)
+        var out: String? = null
+        mainH.post {
+            try { w.evaluateJavascript(code) { out = it; latch.countDown() } } catch (_: Throwable) { latch.countDown() }
+        }
+        try { latch.await(ms, TimeUnit.MILLISECONDS) } catch (_: InterruptedException) {}
+        return out
+    }
+
+    private fun hasRefresh(w: WebView) = evalWait(w, "typeof window.dlRefresh", 3000) == "\"function\""
+
+    /** صفحة مخفية بتفتح لينك السيرفر بنفس تسجيل الدخول والمفاتيح (localStorage) وتفضل 4 دقايق بس */
+    private fun headless(): WebView? {
+        val a = app ?: return null
+        val url = serverUrl()
+        if (!url.startsWith("http")) return null
+        synchronized(hwLock) {
+            mainH.removeCallbacks(hwKill)
+            var w = hw
+            if (w == null) {
+                val latch = CountDownLatch(1)
+                mainH.post {
+                    try {
+                        val nw = WebView(a)
+                        nw.settings.apply {
+                            javaScriptEnabled = true; domStorageEnabled = true
+                            mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                        }
+                        nw.addJavascriptInterface(HeadlessBridge(), "AndroidPlayer")
+                        nw.webViewClient = object : WebViewClient() {
+                            @androidx.annotation.RequiresApi(Build.VERSION_CODES.O)
+                            override fun onRenderProcessGone(v: WebView, d: RenderProcessGoneDetail): Boolean {
+                                hw = null
+                                try { v.destroy() } catch (_: Throwable) {}
+                                return true
+                            }
+                        }
+                        nw.loadUrl(url)
+                        hw = nw
+                    } catch (_: Throwable) {}
+                    latch.countDown()
+                }
+                try { latch.await(5, TimeUnit.SECONDS) } catch (_: InterruptedException) {}
+                w = hw
+            }
+            if (w == null) return null
+            val t0 = SystemClock.elapsedRealtime()
+            while (SystemClock.elapsedRealtime() - t0 < 45_000) {
+                if (hasRefresh(w)) { mainH.postDelayed(hwKill, 240_000); return w }
+                try { Thread.sleep(700) } catch (_: InterruptedException) {}
+            }
+            mainH.post(hwKill)
+            return null
+        }
+    }
+
+    private fun refreshPage(): WebView? {
+        val m = MainActivity.inst
+        if (m != null && !m.isDestroyed) {
+            try { val w = m.web; if (hasRefresh(w)) return w } catch (_: Throwable) {}
+        }
+        return headless()
+    }
+
+    /** بيطلب من الصفحة (المفتوحة أو المخفية) تجدّد الرابط من الأصل وبيستنى الرد لحد 5 دقايق */
     fun requestRefresh(item: Item): String? {
         if (item.src.isEmpty()) return null
-        val m = MainActivity.inst ?: return null
         item.newUrl = null; item.refreshErr = null
-        m.runJs("window.dlRefresh&&window.dlRefresh(${item.id},${JSONObject.quote(item.src)})")
+        val w = refreshPage() ?: return null
+        val js = "window.dlRefresh&&window.dlRefresh(${item.id},${JSONObject.quote(item.src)})"
+        mainH.post { try { w.evaluateJavascript(js, null) } catch (_: Throwable) {} }
         val t0 = SystemClock.elapsedRealtime()
-        while (SystemClock.elapsedRealtime() - t0 < 180_000) {
+        while (SystemClock.elapsedRealtime() - t0 < 300_000) {
             if (item.cancel) return null
             item.newUrl?.let { return it }
             if (item.refreshErr != null) return null
@@ -642,7 +735,18 @@ class DownloadService : Service() {
                 item.uri = r.finish(this)
                 item.partUri = null; item.gots = null
             } else {
-                val (c0, fin) = open(item.url, if (want > 1) "bytes=0-0" else null)
+                val rng0 = if (want > 1) "bytes=0-0" else null
+                val first = try { open(item.url, rng0) } catch (e: IOException) {
+                    // الرابط القديم مات (بعد ساعات/يوم): نجيب رابط جديد من الأصل ونبدأ بيه تلقائي
+                    if (item.src.isNotEmpty() && Regex("HTTP (401|403|404|410)").containsMatchIn(e.message ?: "")) {
+                        item.note = "🔄 بجدد الرابط..."
+                        val nu = DownloadQueue.requestRefresh(item)
+                            ?: throw IOException("ماقدرتش أجدّد الرابط — جرّب تاني")
+                        item.url = nu; item.note = ""
+                        open(nu, rng0)
+                    } else throw e
+                }
+                val (c0, fin) = first
                 conn = c0
                 item.fname = dlFileNameOf(c0, fin)
                 if (item.ep == null && dlEp(item.name) == null) item.ep = dlEp(item.fname)
@@ -739,12 +843,14 @@ class DownloadService : Service() {
         val fail = AtomicReference<String?>(null)
         val curUrl = AtomicReference(url0)
         val refreshLock = Any()
+        val refreshN = AtomicInteger(0)
         fun lenOf(i: Int) = minOf(total, (i + 1) * chunk) - i * chunk
         fun snapshot() { item.gots = LongArray(n) { got.get(it) } }
         snapshot()
 
         fun refresh(bad: String): Boolean = synchronized(refreshLock) {
             if (curUrl.get() != bad) return@synchronized true
+            if (refreshN.incrementAndGet() > 6) return@synchronized false   // الرابط الجديد بيموت تاني وتاني: نوقف
             item.note = "🔄 بجدد الرابط..."
             val nu = DownloadQueue.requestRefresh(item) ?: return@synchronized false
             val pr = probeUrl(nu)
@@ -794,7 +900,7 @@ class DownloadService : Service() {
                     } catch (ex: Exception) {
                         if (item.cancel) return@Runnable
                         val msg = ex.message ?: ""
-                        if (Regex("HTTP (401|403|404|410)").containsMatchIn(msg)) {
+                        if (Regex("HTTP (401|403|404|410)").containsMatchIn(msg) || msg.contains("مش بيدعم التقسيم")) {
                             // الرابط انتهى: نجدّده من الـdebrid ونكمّل
                             if (!refresh(used)) { fail.compareAndSet(null, if (item.src.isEmpty()) "الرابط انتهى ومينفعش يتجدّد" else "ماقدرتش أجدّد الرابط"); return@Runnable }
                             continue

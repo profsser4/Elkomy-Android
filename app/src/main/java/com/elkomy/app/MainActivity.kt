@@ -46,6 +46,7 @@ class MainActivity : AppCompatActivity() {
         super.onActivityResult(requestCode, resultCode, data)
     }
     override fun onResume() { super.onResume(); UpdateManager.check(this) }
+    override fun onDestroy() { if (inst === this) inst = null; super.onDestroy() }
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
         if (level >= TRIM_MEMORY_RUNNING_LOW) try { web.clearCache(false) } catch (_: Exception) {}
