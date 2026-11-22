@@ -33,6 +33,18 @@ class MainActivity : AppCompatActivity() {
         web.visibility = android.view.View.VISIBLE
         window.decorView.systemUiVisibility = 0
     }
+    // رفع الملفات/الصور من الصفحة (بدونه أي input type=file مش بيفتح في الـWebView)
+    private var fileCb: ValueCallback<Array<Uri>>? = null
+    private val FILE_REQ = 4242
+    @Suppress("DEPRECATION")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (requestCode == FILE_REQ) {
+            val r: Array<Uri>? = if (resultCode == RESULT_OK) WebChromeClient.FileChooserParams.parseResult(resultCode, data) else null
+            fileCb?.onReceiveValue(r); fileCb = null
+            return
+        }
+        super.onActivityResult(requestCode, resultCode, data)
+    }
     override fun onResume() { super.onResume(); UpdateManager.check(this) }
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
@@ -200,6 +212,19 @@ class MainActivity : AppCompatActivity() {
                     android.view.View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or android.view.View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
             }
             override fun onHideCustomView() { hideCustom() }
+            @Suppress("DEPRECATION")
+            override fun onShowFileChooser(w: WebView, cb: ValueCallback<Array<Uri>>, p: FileChooserParams): Boolean {
+                fileCb?.onReceiveValue(null)
+                fileCb = cb
+                return try {
+                    startActivityForResult(p.createIntent(), FILE_REQ)
+                    true
+                } catch (e: Exception) {
+                    fileCb = null
+                    Toast.makeText(this@MainActivity, "مفيش تطبيق لاختيار الملفات", Toast.LENGTH_LONG).show()
+                    false
+                }
+            }
         }
         web.webViewClient = object : WebViewClient() {
             override fun onPageFinished(v: WebView, u: String?) {
