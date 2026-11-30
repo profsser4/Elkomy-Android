@@ -1463,6 +1463,14 @@ class PlayerActivity : AppCompatActivity() {
             showHud("📐 " + (aspects[aspectIdx] ?: "تلقائي"))
             panel?.dismiss()
         })
+        inner.addView(optionRow("🎞  فك التشفير: " + (if (hwOn) "هاردوير" else "سوفتوير (لو الصورة سودا)"), false) {
+            hwOn = !hwOn
+            hwRetried = true
+            getSharedPreferences("hw", MODE_PRIVATE).edit().putBoolean("sw:" + curUrl, !hwOn).apply()
+            val p = (maxOf(0L, mp.time) / 1000).toInt()
+            panel?.dismiss()
+            loadMedia(curUrl, p); mp.play()
+        })
         inner.addView(stepper("تأخير الصوت", { try { mp.audioDelay } catch (_: Throwable) { 0L } }, { try { mp.setAudioDelay(it) } catch (_: Throwable) {} }))
         inner.addView(stepper("تأخير الترجمة", { if (ownOn) ownDelayUs else try { mp.spuDelay } catch (_: Throwable) { 0L } }, { v -> if (ownOn) { ownDelayUs = v; fixSoon() } else { try { mp.setSpuDelay(v) } catch (_: Throwable) {} } }))
         inner.addView(optionRow("🎨  شكل الترجمة (الحجم / الخلفية / اللون)", false) { openCueStyle() })
@@ -2651,6 +2659,7 @@ class PlayerActivity : AppCompatActivity() {
             pfd = fd
             if (fd != null) Media(vlc, fd.fileDescriptor) else Media(vlc, u)
         } else Media(vlc, u)
+        if (getSharedPreferences("hw", MODE_PRIVATE).getBoolean("sw:$url", false)) hwOn = false
         m.setHWDecoderEnabled(hwOn, false)
         var st = startIntent
         if (freshStart) {
