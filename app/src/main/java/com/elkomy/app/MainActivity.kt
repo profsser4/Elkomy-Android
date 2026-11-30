@@ -82,6 +82,9 @@ class MainActivity : AppCompatActivity() {
         fun saveText(name: String, text: String) = runOnUiThread { saveTxt(name, text) }
         @JavascriptInterface
         fun checkUpdate() = runOnUiThread { UpdateManager.check(this@MainActivity, true) }
+        /** تحديث إجباري: بينزّل ويثبّت على طول من غير سؤال */
+        @JavascriptInterface
+        fun forceUpdate() = runOnUiThread { UpdateManager.check(this@MainActivity, true, true) }
         @JavascriptInterface
         fun appVersion(): Int = BuildConfig.VERSION_CODE
         @JavascriptInterface

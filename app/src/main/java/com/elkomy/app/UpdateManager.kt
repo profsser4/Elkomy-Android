@@ -22,7 +22,8 @@ object UpdateManager {
     @Volatile private var busy = false
     private var lastCheck = 0L
 
-    fun check(a: Activity, manual: Boolean = false) {
+    /** force = تحديث إجباري: لو في نسخة أحدث بيبدأ التنزيل على طول من غير سؤال ولا «بعدين» */
+    fun check(a: Activity, manual: Boolean = false, force: Boolean = false) {
         val repo = BuildConfig.REPO
         if (!repo.contains("/") || repo.contains("CHANGE-ME")) {
             if (manual) Toast.makeText(a, "رابط التحديث مش متضبط", Toast.LENGTH_LONG).show()
@@ -39,7 +40,10 @@ object UpdateManager {
                 val latest = c.inputStream.bufferedReader().readText().trim().toInt()
                 a.runOnUiThread {
                     if (a.isFinishing) return@runOnUiThread
-                    if (latest > BuildConfig.VERSION_CODE) ask(a, repo)
+                    if (latest > BuildConfig.VERSION_CODE) {
+                        if (force) download(a, "https://github.com/$repo/releases/latest/download/app-debug.apk")
+                        else ask(a, repo)
+                    }
                     else if (manual) Toast.makeText(a, "إنت على آخر نسخة ✓", Toast.LENGTH_SHORT).show()
                 }
             } catch (_: Exception) {
