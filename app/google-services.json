@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "311431369679",
+    "project_id": "torflix-db337",
+    "storage_bucket": "torflix-db337.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:311431369679:android:a0302c2220b7ff285df8ba",
+        "android_client_info": {
+          "package_name": "com.elkomy.app"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyBj7ZexIUi6pJ2yKrUXOczcsrLYYAq5nPk"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
