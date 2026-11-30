@@ -13,7 +13,9 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.os.Handler
+import android.net.wifi.WifiManager
 import android.os.IBinder
+import android.os.PowerManager
 import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
@@ -475,6 +477,8 @@ class DownloadService : Service() {
     private var lastStartId = 0
     private var lastNotify = 0L
     private val main = Handler(Looper.getMainLooper())
+    private var wake: PowerManager.WakeLock? = null
+    private var wifi: WifiManager.WifiLock? = null
 
     companion object {
         private const val CH = "dl_progress"
@@ -485,10 +489,28 @@ class DownloadService : Service() {
 
     override fun onBind(i: Intent?): IBinder? = null
 
+    override fun onDestroy() {
+        try { if (wake?.isHeld == true) wake?.release() } catch (_: Throwable) {}
+        try { if (wifi?.isHeld == true) wifi?.release() } catch (_: Throwable) {}
+        super.onDestroy()
+    }
+
     private fun nm() = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
 
+    @Suppress("DEPRECATION")
     override fun onCreate() {
         super.onCreate()
+        // الشاشة مقفولة: من غير WakeLock المعالج بينام والتحميل بيقف، ومن غير WifiLock الواي فاي بيدخل توفير الطاقة
+        try {
+            wake = (getSystemService(Context.POWER_SERVICE) as PowerManager)
+                .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "torflix:download")
+                .apply { setReferenceCounted(false); acquire(10 * 60 * 60 * 1000L) }
+        } catch (_: Throwable) {}
+        try {
+            wifi = (applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager)
+                .createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "torflix:download")
+                .apply { setReferenceCounted(false); acquire() }
+        } catch (_: Throwable) {}
         if (Build.VERSION.SDK_INT >= 26) {
             val mgr = nm()
             mgr.createNotificationChannel(NotificationChannel(CH, "تقدم التحميل", NotificationManager.IMPORTANCE_LOW))

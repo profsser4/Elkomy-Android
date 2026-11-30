@@ -18,6 +18,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import java.io.File
+import com.google.firebase.messaging.FirebaseMessaging
 
 class MainActivity : AppCompatActivity() {
     lateinit var web: WebView
@@ -85,6 +86,9 @@ class MainActivity : AppCompatActivity() {
         fun appVersion(): Int = BuildConfig.VERSION_CODE
         @JavascriptInterface
         fun dlActive(): Int = DownloadQueue.activeCount()
+        /** توكن إشعارات الجهاز (FCM): الصفحة بتسجّله على السيرفر عشان توصلك إشعارات والموبايل مقفول */
+        @JavascriptInterface
+        fun getFcmToken(): String = prefs.getString("fcm", "") ?: ""
         @JavascriptInterface
         fun changeServer() {} // مقفول: اللينك ثابت جوه التطبيق
 
@@ -229,6 +233,7 @@ class MainActivity : AppCompatActivity() {
         }
         web.webViewClient = object : WebViewClient() {
             override fun onPageFinished(v: WebView, u: String?) {
+                pageReady = true; deliverPush()
                 // شارة صغيرة بتعرض رقم النسخة؛ لو دوست عليها بيفحص التحديث
                 val js = "(function(){if(document.getElementById('appVerBadge'))return;" +
                     "var b=document.createElement('div');b.id='appVerBadge';" +
@@ -284,7 +289,10 @@ class MainActivity : AppCompatActivity() {
         if (bakedOk()) web.loadUrl(BuildConfig.SERVER_URL)
         else askUrl("اللينك مش متضبط في server_url.txt") // بيظهر بس لو البناء فيه CHANGE-ME
         checkUpdate()
+        ensurePushChannel(this)
         askNotifPermission()
+        fetchFcm()
+        takePush(intent)
     }
 
     /** أندرويد 13+ محتاج إذن الإشعارات عشان إشعار نسبة التحميل يظهر */
@@ -293,6 +301,63 @@ class MainActivity : AppCompatActivity() {
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.POST_NOTIFICATIONS), 77)
         }
+    }
+
+    // ---------- إشعارات FCM ----------
+    private var pushUrl: String? = null
+    private var pageReady = false
+
+    /** بيجيب توكن الجهاز. لو ملف google-services.json مش مضاف مش هيوقع التطبيق. */
+    private fun fetchFcm() {
+        try {
+            FirebaseMessaging.getInstance().token.addOnSuccessListener { t -> if (!t.isNullOrBlank()) saveFcm(t) }
+        } catch (_: Throwable) {}
+    }
+
+    /** بيحفظ التوكن ويبلّغ الصفحة (window.onFcmToken) تسجّله على السيرفر */
+    fun saveFcm(t: String) {
+        prefs.edit().putString("fcm", t).apply()
+        try { runJs("window.onFcmToken&&onFcmToken(${org.json.JSONObject.quote(t)})") } catch (_: Throwable) {}
+    }
+
+    /** العضو داس على إشعار: بنفتح المكان اللي فيه (مثلاً #open=tv:123) بعد ما الصفحة تجهز */
+    private fun takePush(i: Intent?) {
+        val u = i?.getStringExtra("url")
+        if (!u.isNullOrBlank()) { pushUrl = u; i.removeExtra("url") }
+        deliverPush()
+    }
+
+    private fun deliverPush() {
+        val u = pushUrl ?: return
+        if (!pageReady) return
+        pushUrl = null
+        web.postDelayed({ web.evaluateJavascript("window.handlePushUrl&&handlePushUrl(${org.json.JSONObject.quote(u)})", null) }, 600)
+    }
+
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        takePush(intent)
+    }
+
+    /** التحميل بالخلفية والشاشة مقفولة: نطلب استثناء من توفير البطارية مرة واحدة (مهم في شاومي/سامسونج/أوبو) */
+    @SuppressLint("BatteryLife")
+    private fun askBatteryExemption() {
+        try {
+            if (prefs.getBoolean("batAsked", false)) return
+            val pm = getSystemService(POWER_SERVICE) as android.os.PowerManager
+            if (pm.isIgnoringBatteryOptimizations(packageName)) return
+            prefs.edit().putBoolean("batAsked", true).apply()
+            AlertDialog.Builder(this).setTitle("إكمال التحميل والشاشة مقفولة")
+                .setMessage("عشان التحميل يكمّل وانت قافل الموبايل، اسمح للتطبيق إنه يشتغل من غير قيود البطارية.")
+                .setPositiveButton("اسمح") { _, _ ->
+                    try {
+                        startActivity(Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS)
+                            .setData(Uri.parse("package:$packageName")))
+                    } catch (_: Exception) {}
+                }
+                .setNegativeButton("بعدين", null).show()
+        } catch (_: Throwable) {}
     }
 
     private fun checkUpdate() = UpdateManager.check(this)
@@ -309,6 +374,7 @@ class MainActivity : AppCompatActivity() {
                 it.state == DownloadQueue.State.QUEUED || it.state == DownloadQueue.State.RUNNING
             }
             val q = DownloadQueue.enqueue(this, url, n, src)
+            askBatteryExemption()
             val tag = dlEpOf(q)?.let { e -> " · الحلقة ${e.second}" } ?: ""
             Toast.makeText(
                 this,
