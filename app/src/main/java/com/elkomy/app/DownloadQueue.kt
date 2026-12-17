@@ -28,8 +28,12 @@ import android.webkit.WebViewClient
 import android.webkit.MimeTypeMap
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import com.yausername.ffmpeg.FFmpeg
+import com.yausername.youtubedl_android.YoutubeDL
+import com.yausername.youtubedl_android.YoutubeDLRequest
 import java.io.BufferedOutputStream
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.OutputStream
@@ -139,6 +143,12 @@ private fun dlFileNameOf(c: HttpURLConnection?, url: String): String {
 }
 private fun dlUrlName(url: String): String = try { Uri.decode(Uri.parse(url).lastPathSegment ?: "") } catch (_: Throwable) { "" }
 
+/** رقم عملية yt-dlp لكل تحميل (عشان نقدر نوقفها/نلغيها) */
+private fun ytPid(i: DownloadQueue.Item): String = "dl" + i.id
+private fun ytKill(i: DownloadQueue.Item) {
+    try { YoutubeDL.getInstance().destroyProcessById(ytPid(i)) } catch (_: Throwable) {}
+}
+
 /**
  * طابور التحميل: ملف ورا ملف تلقائي (واحد بس بيتحمّل في نفس الوقت).
  * الاستخدام من أي مكان:  DownloadQueue.enqueue(context, url, "اسم.mkv")
@@ -146,7 +156,7 @@ private fun dlUrlName(url: String): String = try { Uri.decode(Uri.parse(url).las
 object DownloadQueue {
     enum class State { QUEUED, RUNNING, DONE, FAILED, CANCELED }
 
-    class Item(val id: Long, @Volatile var url: String, val name: String, @Volatile var batch: Int) {
+    class Item(val id: Long, @Volatile var url: String, @Volatile var name: String, @Volatile var batch: Int) {
         @Volatile var src = ""                 // وصف بيستخدمه التطبيق يجدّد الرابط لو انتهى (debrid)
         @Volatile var partUri: String? = null   // الملف الناقص اللي بنكمّل عليه
         @Volatile var chunk = 0L
@@ -167,6 +177,11 @@ object DownloadQueue {
         @Volatile var segs = IntArray(0)
         @Volatile var ep: Pair<Int, Int>? = null   // الموسم/الحلقة لو اتعرفوا من الرابط أو اسم الملف الحقيقي
         @Volatile var fname = ""                  // اسم الملف الحقيقي من السيرفر
+        @Volatile var ytdl = false                 // التحميل بمحرك yt-dlp (مواقع الفيديو)
+        @Volatile var fmt = ""                    // اختيار الصيغة/الجودة بتاع yt-dlp (-f)، فاضي = الافتراضي
+        @Volatile var audio = ""                  // لو مش فاضي: صوت بس بالصيغة دي (mp3 / m4a / opus)
+        @Volatile var autoName = false            // الاسم لسه الرابط: هيتبدّل باسم الفيديو الحقيقي
+        @Volatile var tmpDir: String? = null      // مجلد الملفات المؤقتة (فيه الجزء الناقص للاستكمال)
         @Volatile var ts = 0L                      // وقت الإضافة
         @Volatile var fin = 0L                     // وقت الاكتمال
     }
@@ -215,6 +230,8 @@ object DownloadQueue {
                 it.total = o.optLong("total"); it.done = o.optLong("done"); it.acc = it.done
                 it.uri = o.optString("uri").ifEmpty { null }
                 it.src = o.optString("src")
+                it.ytdl = o.optBoolean("ytdl"); it.fmt = o.optString("fmt"); it.audio = o.optString("audio")
+                it.autoName = o.optBoolean("auto"); it.tmpDir = o.optString("tmp").ifEmpty { null }
                 it.fname = o.optString("fname"); it.ts = o.optLong("ts"); it.fin = o.optLong("fin")
                 if (o.has("es") && o.has("ee")) it.ep = Pair(o.getInt("es"), o.getInt("ee"))
                 val st = State.valueOf(o.optString("state", "FAILED"))
@@ -233,6 +250,11 @@ object DownloadQueue {
                         it.error = "اتقطع — دوس ▶ تكمّل من نفس المكان"
                     } else { it.done = 0; it.error = "اتقطع (التطبيق اتقفل)" }
                 }
+                if (it.ytdl && it.state != State.DONE) {
+                    it.done = 0; it.partUri = null; it.gots = null
+                    val d = it.tmpDir
+                    it.error = if (d != null && File(d).exists()) "اتقطع — دوس ▶ تكمّل من نفس المكان" else "اتقطع (التطبيق اتقفل)"
+                }
                 items.add(it); mx = maxOf(mx, it.id)
             }
             seq.set(mx + 1)
@@ -244,7 +266,14 @@ object DownloadQueue {
         app?.getSharedPreferences("dlq", Context.MODE_PRIVATE)?.edit()?.putInt("conns", n)?.apply()
     }
 
-    fun togglePause(item: Item) { if (item.state == State.RUNNING) item.paused = !item.paused }
+    fun togglePause(item: Item) {
+        if (item.state != State.RUNNING) return
+        if (item.ytdl) {
+            // yt-dlp: الإيقاف = نقفل العملية ونسيب الملفات المؤقتة، وزرار ▶ بيكمّل من نفس المكان
+            item.paused = true
+            ytKill(item)
+        } else item.paused = !item.paused
+    }
 
     fun activeCount() = items.count { it.state == State.QUEUED || it.state == State.RUNNING }
 
@@ -265,6 +294,8 @@ object DownloadQueue {
                     .put("state", it.state.name).put("total", it.total).put("done", it.done).put("uri", it.uri ?: "")
                     .put("src", it.src).put("part", it.partUri ?: "").put("chunk", it.chunk)
                     .put("fname", it.fname).put("ts", it.ts).put("fin", it.fin)
+                    .put("ytdl", it.ytdl).put("fmt", it.fmt).put("audio", it.audio)
+                    .put("auto", it.autoName).put("tmp", it.tmpDir ?: "")
                     .apply { it.ep?.let { e -> put("es", e.first).put("ee", e.second) } }
                     .put("gots", JSONArray((it.gots ?: LongArray(0)).toList())))
             }
@@ -307,13 +338,41 @@ object DownloadQueue {
         return item
     }
 
+    /**
+     * تحميل من أي موقع فيديو/صوت بمحرك yt-dlp (يوتيوب وغيره).
+     * title فاضي = الاسم الحقيقي بيتجاب لوحده. fmt = اختيار yt-dlp للجودة (فاضي = الأفضل، MP4 لو متاح).
+     * audio = "mp3" أو "m4a" أو "opus" لتحميل الصوت بس.
+     */
+    fun enqueueYtdl(ctx: Context, url: String, title: String = "", fmt: String = "", audio: String = ""): Item {
+        val item: Item
+        synchronized(this) {
+            val same = items.firstOrNull {
+                (it.state == State.QUEUED || it.state == State.RUNNING) && it.url == url && it.fmt == fmt && it.audio == audio
+            }
+            if (same != null) return same
+            if (!busy()) batch++
+            val nm = title.trim().ifEmpty { url }
+            item = Item(seq.getAndIncrement(), url, nm, batch)
+            item.ytdl = true
+            item.fmt = fmt
+            item.audio = audio
+            item.autoName = title.isBlank()
+            item.ts = System.currentTimeMillis()
+            item.ep = dlEp(nm)
+            items.add(item)
+        }
+        save()
+        start(ctx)
+        return item
+    }
+
     fun start(ctx: Context) {
         val app = ctx.applicationContext
         ContextCompat.startForegroundService(app, Intent(app, DownloadService::class.java))
     }
 
     fun cancel(item: Item) {
-        if (item.state == State.RUNNING) item.cancel = true
+        if (item.state == State.RUNNING) { item.cancel = true; if (item.ytdl) ytKill(item) }
         else if (item.state == State.QUEUED) item.state = State.CANCELED
     }
 
@@ -335,6 +394,7 @@ object DownloadQueue {
 
     /** بيمسح الملف الناقص من الجهاز */
     fun dropPartial(item: Item) {
+        item.tmpDir?.let { d -> try { File(d).deleteRecursively() } catch (_: Throwable) {}; item.tmpDir = null }
         val u = item.partUri ?: return
         item.partUri = null; item.gots = null; item.chunk = 0
         val a = app ?: return
@@ -455,7 +515,11 @@ object DownloadQueue {
     }
 
     fun clearFinished() {
-        items.removeAll { it.state == State.CANCELED || (it.state == State.FAILED && it.partUri == null) }   // المكتمل بيفضل عشان تشغّله من التطبيق؛ امسحه بالسلة 🗑
+        val rm = items.filter {
+            it.state == State.CANCELED || (it.state == State.FAILED && it.partUri == null && !(it.ytdl && it.tmpDir != null))
+        }
+        rm.forEach { dropPartial(it) }
+        items.removeAll(rm.toSet())   // المكتمل بيفضل عشان تشغّله من التطبيق؛ امسحه بالسلة 🗑
         save()
     }
 
@@ -484,6 +548,13 @@ class DownloadService : Service() {
         private const val CH = "dl_progress"
         private const val CH_DONE = "dl_done"
         private const val NOTIF_ID = 4711
+
+        // yt-dlp: المحرك بيتجهّز مرة واحدة بس (أول مرة بياخد كام ثانية)
+        private val YT_LOCK = Any()
+        @Volatile private var ytReady = false
+        private val YT_DEST = Regex("""\[download\] Destination: (.+)""")
+        private val YT_SIZE = Regex("""of\s+~?\s*([\d.]+)\s*([KMGT]?i?B)""", RegexOption.IGNORE_CASE)
+        private val YT_SPD = Regex("""at\s+([\d.]+)\s*([KMGT]?i?B)/s""", RegexOption.IGNORE_CASE)
         private const val UA = "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36"
     }
 
@@ -727,6 +798,7 @@ class DownloadService : Service() {
     }
 
     private fun download(item: DownloadQueue.Item) {
+        if (item.ytdl) { downloadYtdl(item); return }
         item.state = DownloadQueue.State.RUNNING
         val resume = DownloadQueue.canResume(item)
         if (resume) item.done = item.gots!!.sum()
@@ -845,6 +917,161 @@ class DownloadService : Service() {
             }
         } finally {
             try { conn?.disconnect() } catch (_: Throwable) {}
+            DownloadQueue.account(item, true)
+            DownloadQueue.save()
+        }
+    }
+
+    // ---------- تحميل بمحرك yt-dlp (+1000 موقع) ----------
+    private fun ensureYt(): Boolean = synchronized(YT_LOCK) {
+        if (ytReady) return@synchronized true
+        try {
+            YoutubeDL.getInstance().init(applicationContext)
+            try { FFmpeg.getInstance().init(applicationContext) } catch (_: Throwable) {}
+            ytReady = true
+            true
+        } catch (_: Throwable) { false }
+    }
+
+    private fun ytBytes(n: String, u: String): Long {
+        val v = n.toDoubleOrNull() ?: return 0L
+        val m = when (u.uppercase()) {
+            "KIB", "KB" -> 1024.0
+            "MIB", "MB" -> 1048576.0
+            "GIB", "GB" -> 1073741824.0
+            "TIB", "TB" -> 1099511627776.0
+            else -> 1.0
+        }
+        return (v * m).toLong()
+    }
+
+    /** رسالة الخطأ من yt-dlp بشكل مختصر ومفهوم */
+    private fun ytErr(e: Throwable): String {
+        val all = (e.message ?: "").trim()
+        val line = all.lines().lastOrNull { it.contains("ERROR:") }
+            ?: all.lines().firstOrNull { it.isNotBlank() } ?: "فشل التحميل"
+        val s = line.substringAfter("ERROR:").trim()
+        return when {
+            s.contains("Unsupported URL", true) -> "الرابط ده مش مدعوم"
+            s.contains("Sign in", true) || s.contains("not a bot", true) || s.contains("login", true) ->
+                "الموقع طالب تسجيل دخول (محتاج Cookies)"
+            s.contains("Unable to resolve", true) || s.contains("unreachable", true) || s.contains("timed out", true) ->
+                "مشكلة في النت"
+            else -> s.ifEmpty { "فشل التحميل" }.take(80)
+        }
+    }
+
+    /** الملف النهائي في المجلد المؤقت (أكبر ملف مش ناقص) */
+    private fun pickOutput(dir: File): File? = dir.listFiles()
+        ?.filter {
+            it.isFile && it.length() > 0 && !it.name.endsWith(".part") && !it.name.endsWith(".ytdl") &&
+                !it.name.endsWith(".temp") && !it.name.contains(".part-")
+        }
+        ?.maxByOrNull { it.length() }
+
+    /** بيقرا سطر من مخرجات yt-dlp: الاسم، الحجم، السرعة، والنسبة */
+    private fun onYtLine(item: DownloadQueue.Item, p: Float, line: String) {
+        if (item.autoName) {
+            YT_DEST.find(line)?.let { m ->
+                var n = File(m.groupValues[1].trim()).name.substringBeforeLast('.')
+                n = n.replace(Regex("\\.f[\\w-]+$"), "")
+                if (n.isNotBlank()) item.name = n
+            }
+        }
+        if (line.contains("[Merger]") || line.contains("[VideoRemuxer]")) item.note = "🔧 بدمج الصوت والصورة..."
+        else if (line.contains("[ExtractAudio]")) item.note = "🎵 بحوّل الصوت..."
+        if (line.startsWith("[download]") && line.contains("%")) {
+            YT_SIZE.find(line)?.let { m ->
+                val s = ytBytes(m.groupValues[1], m.groupValues[2])
+                if (s > 0) item.total = s
+            }
+            YT_SPD.find(line)?.let { m -> item.speed = ytBytes(m.groupValues[1], m.groupValues[2]) }
+            if (p >= 0f && item.total > 0) item.done = (item.total * (p / 100.0)).toLong()
+        }
+        notifyProgress(item, false)
+    }
+
+    private fun downloadYtdl(item: DownloadQueue.Item) {
+        item.state = DownloadQueue.State.RUNNING
+        item.done = 0; item.total = 0; item.segs = IntArray(0)
+        item.speed = 0; item.error = ""; item.note = ""
+        item.paused = false; item.conns = 0
+        notifyProgress(item, true)
+        val dir = File(getExternalFilesDir("ytdl") ?: File(filesDir, "ytdl"), item.id.toString())
+        item.tmpDir = dir.absolutePath
+        var sink: Sink? = null
+        try {
+            dir.mkdirs()
+            item.note = "🔧 بجهّز المحرك..."
+            if (!ensureYt()) throw IOException("مقدرتش أجهّز محرك التحميل")
+            item.note = ""
+            if (item.cancel) throw IOException("canceled")
+
+            val rq = YoutubeDLRequest(item.url)
+            rq.addOption("--no-playlist")
+            rq.addOption("--newline")
+            rq.addOption("--no-mtime")
+            rq.addOption("--retries", "10")
+            rq.addOption("--fragment-retries", "10")
+            rq.addOption("-N", DownloadQueue.conns.coerceIn(1, 16).toString())
+            rq.addOption("-o", dir.absolutePath + "/%(title).150B.%(ext)s")
+            if (item.audio.isNotEmpty()) {
+                rq.addOption("-x")
+                rq.addOption("--audio-format", item.audio)
+                rq.addOption("--audio-quality", "0")
+                rq.addOption("-f", item.fmt.ifEmpty { "ba/b" })
+            } else {
+                rq.addOption("-f", item.fmt.ifEmpty { "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b" })
+                rq.addOption("--merge-output-format", "mp4")
+            }
+
+            YoutubeDL.getInstance().execute(rq, ytPid(item)) { p: Float, _: Long, line: String ->
+                onYtLine(item, p, line)
+            }
+
+            if (item.cancel) throw IOException("canceled")
+            val out = pickOutput(dir) ?: throw IOException("التحميل خلص من غير ملف")
+            // نقل الملف من المجلد المؤقت لمجلد التحميلات (Download/TorFlix)
+            item.note = "📁 بنقل الملف للتحميلات..."
+            item.speed = 0
+            item.total = out.length(); item.done = out.length()
+            notifyProgress(item, true)
+            val sk = openSink(safeName(out.name))
+            sink = sk
+            FileInputStream(out).use { ins ->
+                val buf = ByteArray(256 * 1024)
+                while (true) {
+                    if (item.cancel) throw IOException("canceled")
+                    val r = ins.read(buf)
+                    if (r < 0) break
+                    sk.out.write(buf, 0, r)
+                }
+            }
+            item.uri = sk.finish(this)
+            item.fname = out.name
+            if (item.autoName) { item.name = out.nameWithoutExtension; item.autoName = false }
+            try { dir.deleteRecursively() } catch (_: Throwable) {}
+            item.tmpDir = null
+            item.speed = 0; item.conns = 0; item.note = ""; item.paused = false
+            item.fin = System.currentTimeMillis()
+            item.state = DownloadQueue.State.DONE
+            notifyDone(item)
+        } catch (e: Exception) {
+            sink?.abort(this)
+            item.speed = 0; item.conns = 0; item.note = ""
+            if (item.cancel) {
+                try { dir.deleteRecursively() } catch (_: Throwable) {}
+                item.tmpDir = null
+                item.state = DownloadQueue.State.CANCELED
+            } else if (item.paused) {
+                item.paused = false
+                item.state = DownloadQueue.State.FAILED
+                item.error = "متوقف — دوس ▶ تكمّل من نفس المكان"
+            } else {
+                item.state = DownloadQueue.State.FAILED
+                item.error = ytErr(e) + " — دوس ▶ تحاول تاني"
+            }
+        } finally {
             DownloadQueue.account(item, true)
             DownloadQueue.save()
         }

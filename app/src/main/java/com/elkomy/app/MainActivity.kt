@@ -69,6 +69,12 @@ class MainActivity : AppCompatActivity() {
         /** نفس التحميل بس مع وصف يستخدمه التطبيق يجدّد الرابط (debrid) لو انتهى وإنت بتكمّل */
         @JavascriptInterface
         fun downloadR(url: String, name: String, src: String) = runOnUiThread { dl(url, name, src) }
+        /**
+         * تحميل من أي موقع فيديو/صوت بمحرك yt-dlp (يوتيوب وغيره).
+         * name فاضي = الاسم الحقيقي بيتجاب لوحده. fmt فاضي = أفضل جودة. audio = "mp3" / "m4a" / "opus" للصوت بس.
+         */
+        @JavascriptInterface
+        fun downloadYt(url: String, name: String, fmt: String, audio: String) = runOnUiThread { dlYt(url, name, fmt, audio) }
         @JavascriptInterface
         fun setLink(id: Long, url: String) { DownloadQueue.setLink(id, url) }
         @JavascriptInterface
@@ -296,6 +302,7 @@ class MainActivity : AppCompatActivity() {
         askNotifPermission()
         fetchFcm()
         takePush(intent)
+        takeShare(intent)
     }
 
     /** أندرويد 13+ محتاج إذن الإشعارات عشان إشعار نسبة التحميل يظهر */
@@ -341,6 +348,7 @@ class MainActivity : AppCompatActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         takePush(intent)
+        takeShare(intent)
     }
 
     /** التحميل بالخلفية والشاشة مقفولة: نطلب استثناء من توفير البطارية مرة واحدة (مهم في شاومي/سامسونج/أوبو) */
@@ -385,6 +393,31 @@ class MainActivity : AppCompatActivity() {
                 Toast.LENGTH_LONG
             ).show()
         } catch (e: Exception) { Toast.makeText(this, "فشل التحميل: ${e.message}", Toast.LENGTH_LONG).show() }
+    }
+
+    /** تحميل بمحرك yt-dlp: بيدخل نفس الطابور (ملف ورا ملف) */
+    private fun dlYt(url: String, name: String, fmt: String = "", audio: String = "") {
+        try {
+            val before = DownloadQueue.items.count {
+                it.state == DownloadQueue.State.QUEUED || it.state == DownloadQueue.State.RUNNING
+            }
+            DownloadQueue.enqueueYtdl(this, url.trim(), if (name.isBlank()) "" else clean(name), fmt, audio)
+            askBatteryExemption()
+            Toast.makeText(
+                this,
+                if (before == 0) "بدأ التحميل ⬇ (تابعه من زرار التحميلات)" else "اتضاف للطابور · رقم ${before + 1}",
+                Toast.LENGTH_LONG
+            ).show()
+        } catch (e: Exception) { Toast.makeText(this, "فشل التحميل: ${e.message}", Toast.LENGTH_LONG).show() }
+    }
+
+    /** مشاركة لينك من أي تطبيق (يوتيوب، متصفح...) لـTorFlix: بيتحمّل على طول */
+    private fun takeShare(i: Intent?) {
+        if (i == null || i.action != Intent.ACTION_SEND) return
+        val t = i.getStringExtra(Intent.EXTRA_TEXT) ?: return
+        i.action = null
+        val u = Regex("https?://\\S+").find(t)?.value ?: return
+        dlYt(u, "")
     }
 
     private fun saveTxt(name: String, text: String) {
