@@ -136,6 +136,9 @@ class IconView(ctx: Context, kind: Int) : View(ctx) {
 class PlayerActivity : AppCompatActivity() {
     companion object {
         @Volatile var inst: PlayerActivity? = null
+        @Volatile var stageLaunching = false
+        @Volatile var stageCancelled = false
+        @Volatile var pendingPlay: Triple<String, String, Int>? = null
         const val AI_URL = "https://api.anthropic.com/v1/messages"
         const val AI_MODEL = "claude-haiku-5-5"
     }
@@ -149,6 +152,13 @@ class PlayerActivity : AppCompatActivity() {
     private lateinit var tvSpeed: TextView
     private lateinit var playBtn: IconView
     private lateinit var spinner: ProgressBar
+    private var stStage: FrameLayout? = null
+    private var stPoster: android.widget.ImageView? = null
+    private var stStageTitle: TextView? = null
+    private var stBufLayer: LinearLayout? = null
+    private var stBufTitle: TextView? = null
+    @Volatile private var staging = false
+    private var stBufShowRun: Runnable? = null
     private lateinit var ripL: TextView
     private lateinit var ripR: TextView
 
@@ -381,6 +391,7 @@ class PlayerActivity : AppCompatActivity() {
                         showUi()
                     }
                     spinner.visibility = View.GONE
+                    staging = false; hideStBuf(); hideStStage()
                     playBtn.setKind(IconView.PAUSE)
                     scheduleHide()
                     if (!subAdded) {
@@ -395,9 +406,9 @@ class PlayerActivity : AppCompatActivity() {
                 }
                 MediaPlayer.Event.Paused -> {
                     playBtn.setKind(IconView.PLAY)
-                    h.removeCallbacks(hideRun)
+                    h.removeCallbacks(hideRun); hideStBuf()
                 }
-                MediaPlayer.Event.Buffering -> spinner.visibility = if (ev.buffering < 100f) View.VISIBLE else View.GONE
+                MediaPlayer.Event.Buffering -> onStBuf(ev.buffering < 100f)
                 MediaPlayer.Event.EncounteredError -> {
                     if (hwOn && !hwRetried && cast == null && curUrl.isNotEmpty()) {
                         // أول فشل: نجرّب فك التشفير بالسوفتوير (بيشغّل أي كودك) من نفس المكان
@@ -720,6 +731,7 @@ class PlayerActivity : AppCompatActivity() {
             addView(waitText, LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(14) })
         }
         root.addView(waitLayer, FrameLayout.LayoutParams(-1, -1))
+        initStOverlays()
         castLabel = TextView(this).apply {
             setTextColor(Color.WHITE); textSize = 13f; typeface = Typeface.DEFAULT_BOLD
             setPadding(dp(14), dp(6), dp(14), dp(6))
@@ -793,6 +805,7 @@ class PlayerActivity : AppCompatActivity() {
         plIdx++
         titleText = plTitles[plIdx]
         tvTitle?.text = titleText
+        stStageTitle?.text = titleText.ifBlank { "TorFlix" }; staging = false; hideStBuf()
         sub = ""; pack = null; subAdded = false; subOffNow = false; freshStart = false; n = 0; hwOn = true; hwRetried = false; resolveTried = false; resolvedUrl = null
         clearOwn()
         nextBtn?.visibility = View.GONE
@@ -852,6 +865,64 @@ class PlayerActivity : AppCompatActivity() {
         h.postDelayed(waitTimeout, 60000)
     }
 
+    fun isStaging() = staging
+    fun closeIfStaging() { if (staging) { staging = false; finish() } }
+    private fun cancelStageAndFinish() {
+        staging = false; stageLaunching = false; pendingPlay = null
+        MainActivity.inst?.web?.evaluateJavascript("window._stStageCancel&&_stStageCancel()", null)
+        finish()
+    }
+    private fun mkPulse() = android.view.animation.AlphaAnimation(1f, 0.45f).apply {
+        duration = 900; repeatMode = android.view.animation.Animation.REVERSE; repeatCount = android.view.animation.Animation.INFINITE
+    }
+    private fun mkBar() = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+        isIndeterminate = true; indeterminateTintList = ColorStateList.valueOf(0xFF8B5CF6.toInt())
+    }
+    private fun initStOverlays() {
+        stBufTitle = TextView(this).apply { setTextColor(Color.WHITE); textSize = 26f; typeface = Typeface.DEFAULT_BOLD; gravity = Gravity.CENTER; setPadding(dp(28), 0, dp(28), 0); setShadowLayer(16f, 0f, 4f, Color.BLACK); startAnimation(mkPulse()) }
+        stBufLayer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER; setBackgroundColor(0x88000000.toInt()); visibility = View.GONE; isClickable = false
+            addView(stBufTitle, LinearLayout.LayoutParams(-2, -2))
+            addView(mkBar(), LinearLayout.LayoutParams(dp(220), dp(4)).apply { topMargin = dp(14) })
+        }
+        root.addView(stBufLayer, FrameLayout.LayoutParams(-1, -1))
+        stPoster = android.widget.ImageView(this).apply { scaleType = android.widget.ImageView.ScaleType.CENTER_CROP; alpha = 0.58f }
+        val scrim = View(this).apply { background = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, intArrayOf(0xB3000000.toInt(), 0x44000000.toInt(), 0xEB000000.toInt())) }
+        val closeBtn = TextView(this).apply { text = "✕"; setTextColor(Color.WHITE); textSize = 18f; typeface = Typeface.DEFAULT_BOLD; gravity = Gravity.CENTER; background = round(0xAA0F172A.toInt(), 20); setOnClickListener { cancelStageAndFinish() } }
+        stStageTitle = TextView(this).apply { setTextColor(Color.WHITE); textSize = 28f; typeface = Typeface.DEFAULT_BOLD; gravity = Gravity.CENTER; setPadding(dp(32), 0, dp(32), 0); setShadowLayer(18f, 0f, 5f, Color.BLACK); startAnimation(mkPulse()) }
+        stStage = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK); visibility = View.GONE; isClickable = true
+            addView(stPoster, FrameLayout.LayoutParams(-1, -1))
+            addView(scrim, FrameLayout.LayoutParams(-1, -1))
+            addView(closeBtn, FrameLayout.LayoutParams(dp(40), dp(40), Gravity.TOP or Gravity.START).apply { topMargin = dp(18); marginStart = dp(18) })
+            addView(stStageTitle, FrameLayout.LayoutParams(-1, -2, Gravity.CENTER))
+            addView(mkBar(), FrameLayout.LayoutParams(-1, dp(4), Gravity.BOTTOM).apply { bottomMargin = dp(28); marginStart = dp(36); marginEnd = dp(36) })
+        }
+        root.addView(stStage, FrameLayout.LayoutParams(-1, -1))
+    }
+    fun enterStage(raw: String, poster: String) {
+        staging = true; hideStBuf(); spinner.visibility = View.GONE; waitLayer?.visibility = View.GONE; ui.visibility = View.GONE
+        try { if (::mp.isInitialized && mp.isPlaying) mp.stop() } catch (_: Throwable) {}
+        parseRaw(raw); stStageTitle?.text = titleText.ifBlank { raw.ifBlank { "TorFlix" } }; stPoster?.setImageDrawable(null)
+        stStage?.apply { animate().cancel(); alpha = 1f; visibility = View.VISIBLE; bringToFront() }
+        if (poster.startsWith("http")) Thread {
+            try {
+                val c = java.net.URL(poster).openConnection() as java.net.HttpURLConnection
+                c.connectTimeout = 5000; c.readTimeout = 5000; c.setRequestProperty("User-Agent", "Mozilla/5.0")
+                val b = c.inputStream.use { android.graphics.BitmapFactory.decodeStream(it) }
+                if (b != null) h.post { if (!isDestroyed && !isFinishing) stPoster?.setImageBitmap(b) }
+            } catch (_: Throwable) {}
+        }.start()
+    }
+    private fun hideStStage() { val v = stStage ?: return; if (v.visibility == View.VISIBLE) v.animate().alpha(0f).setDuration(220).withEndAction { v.visibility = View.GONE; v.alpha = 1f }.start() }
+    private fun hideStBuf() { stBufShowRun?.let { h.removeCallbacks(it) }; stBufShowRun = null; stBufLayer?.visibility = View.GONE }
+    private fun onStBuf(b: Boolean) {
+        spinner.visibility = View.GONE
+        if (!b) { hideStBuf(); return }
+        if (stStage?.visibility == View.VISIBLE || waitLayer?.visibility == View.VISIBLE || stBufLayer?.visibility == View.VISIBLE || stBufShowRun != null) return
+        val r = Runnable { stBufShowRun = null; if (!isDestroyed && !isFinishing && stStage?.visibility != View.VISIBLE && waitLayer?.visibility != View.VISIBLE) { stBufTitle?.text = titleText.ifBlank { "TorFlix" }; stBufLayer?.visibility = View.VISIBLE } }
+        stBufShowRun = r; h.postDelayed(r, 300)
+    }
     fun isWaitingNext() = waiting
 
     /** MainActivity بينادي عليها لما الصفحة تجيب رابط الحلقة التالية والمشغّل لسه مفتوح */
@@ -2683,6 +2754,12 @@ class PlayerActivity : AppCompatActivity() {
         CastService.uiAttached = true
         if (!started) {
             started = true
+            stageLaunching = false
+            if (stageCancelled) { stageCancelled = false; return finish() }
+            if (intent.getBooleanExtra("stage", false) && intent.getStringExtra("url").isNullOrEmpty() && intent.data == null) {
+                enterStage(intent.getStringExtra("title") ?: "", intent.getStringExtra("poster") ?: "")
+                pendingPlay?.let { pp -> pendingPlay = null; h.post { if (!isDestroyed && !isFinishing) swapTo(pp.first, pp.second, pp.third) } }
+            } else {
             val url = intent.getStringExtra("url") ?: intent.data?.toString() ?: return finish()
             curUrl = url
             val cs = CastService.dev
@@ -2698,7 +2775,8 @@ class PlayerActivity : AppCompatActivity() {
                 castLabel?.visibility = View.VISIBLE
                 startPoll()
             } else loadMedia(url, intent.getIntExtra("start", 0))
-        }
+                    }
+}
         if (cast == null) mp.play()
         h.post(tick)
     }
@@ -2726,6 +2804,7 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        stageLaunching = false; hideStBuf(); if (staging) { staging = false; MainActivity.inst?.web?.evaluateJavascript("window._stStageCancel&&_stStageCancel()", null) }
         super.onDestroy()
         try { proxySock?.close() } catch (_: Throwable) {}
         h.removeCallbacks(subTick)

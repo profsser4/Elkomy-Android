@@ -55,10 +55,26 @@ class MainActivity : AppCompatActivity() {
     private val prefs by lazy { getSharedPreferences("cfg", MODE_PRIVATE) }
 
     inner class Bridge {
+        private fun pa() = PlayerActivity.inst?.takeIf { !it.isFinishing && !it.isDestroyed }
         @JavascriptInterface
-        fun play(url: String, title: String, startSec: Int) = runOnUiThread {
-            startActivity(Intent(this@MainActivity, PlayerActivity::class.java)
-                .putExtra("url", url).putExtra("title", title).putExtra("start", startSec))
+        fun play(u: String, t: String, s: Int) = runOnUiThread {
+            val c = pa()
+            if (c != null && (c.isWaitingNext() || c.isStaging())) c.swapTo(u, t, s)
+            else if (PlayerActivity.stageLaunching) PlayerActivity.pendingPlay = Triple(u, t, s)
+            else startActivity(Intent(this@MainActivity, PlayerActivity::class.java).putExtra("url", u).putExtra("title", t).putExtra("start", s))
+        }
+        @JavascriptInterface
+        fun openStage(t: String, p: String) = runOnUiThread {
+            PlayerActivity.pendingPlay = null; PlayerActivity.stageCancelled = false
+            pa()?.enterStage(t, p) ?: run {
+                PlayerActivity.stageLaunching = true
+                startActivity(Intent(this@MainActivity, PlayerActivity::class.java).putExtra("stage", true).putExtra("title", t).putExtra("poster", p))
+            }
+        }
+        @JavascriptInterface
+        fun closeStage() = runOnUiThread {
+            PlayerActivity.pendingPlay = null
+            pa()?.closeIfStaging() ?: run { if (PlayerActivity.stageLaunching) PlayerActivity.stageCancelled = true }
         }
         /** بيعرض زرار «الحلقة التالية» + عدّاد في آخر 200 ثانية جوه المشغّل الداخلي */
         @JavascriptInterface
