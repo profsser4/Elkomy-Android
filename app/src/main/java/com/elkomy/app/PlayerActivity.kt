@@ -220,6 +220,7 @@ class PlayerActivity : AppCompatActivity() {
     private var hwRetried = false
     private var resolveTried = false      // محاولة تانية بعد حل تحويلات الرابط يدويًا (TorBox وغيره)
     private var resolvedUrl: String? = null
+    @Volatile private var hxHeaders: Map<String, String> = emptyMap()   // بيانات الطلب اللي بعض المصادر بتشترطها
     private val BROWSER_UA = "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
     private var locked = false
     private var lockBtn: IconView? = null
@@ -2594,6 +2595,7 @@ class PlayerActivity : AppCompatActivity() {
             c.setRequestProperty("User-Agent", BROWSER_UA)
             c.setRequestProperty("Accept-Encoding", "identity")
             if (range != null) c.setRequestProperty("Range", range)
+            for ((k, v) in hxHeaders) c.setRequestProperty(k, v)
             val code = c.responseCode
             val out = cl.getOutputStream()
             val head = StringBuilder("HTTP/1.1 " + code + " " + (c.responseMessage ?: "OK") + "\r\n")
@@ -2724,7 +2726,17 @@ class PlayerActivity : AppCompatActivity() {
                 castLabel?.visibility = View.GONE
             }
         }
-        val u = Uri.parse(resolvedUrl ?: url)
+        // روابط بتشترط Referer/Origin: البيانات جاية في آخر الرابط بعد #hx=
+        val cut = url.indexOf("#hx=")
+        val plain = if (cut > 0) url.substring(0, cut) else url
+        hxHeaders = if (cut > 0) try {
+            val j = JSONObject(String(android.util.Base64.decode(url.substring(cut + 4), android.util.Base64.URL_SAFE), Charsets.UTF_8))
+            j.keys().asSequence().associateWith { j.getString(it) }
+        } catch (_: Throwable) { emptyMap<String, String>() } else emptyMap()
+        val hls = plain.contains(".m3u8", true)
+        // الملفات العادية بتعدّي على البروكسي المحلي (على نفس الموبايل) عشان يبعت كل البيانات
+        val play = if (hxHeaders.isNotEmpty() && !hls) startProxy(plain) ?: plain else plain
+        val u = Uri.parse(resolvedUrl ?: play)
         val m = if (u.scheme == "content") {
             val fd = try { contentResolver.openFileDescriptor(u, "r") } catch (_: Throwable) { null }
             pfd = fd
@@ -2744,6 +2756,10 @@ class PlayerActivity : AppCompatActivity() {
         }
         if (st > 5) m.addOption(":start-time=$st")
         if (u.scheme == "http" || u.scheme == "https") { m.addOption(":http-reconnect=true"); m.addOption(":network-caching=3000"); m.addOption(":http-user-agent=$BROWSER_UA") }
+        if (hls) hxHeaders.forEach { (k, v) ->
+            if (k.equals("User-Agent", true)) m.addOption(":http-user-agent=$v")
+            if (k.equals("Referer", true)) m.addOption(":http-referrer=$v")
+        }
         mp.media = m
         m.release()
     }
