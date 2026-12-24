@@ -2755,7 +2755,7 @@ class PlayerActivity : AppCompatActivity() {
             st = getSharedPreferences("pos", MODE_PRIVATE).getInt("p:$url", 0)
         }
         if (st > 5) m.addOption(":start-time=$st")
-        if (u.scheme == "http" || u.scheme == "https") { m.addOption(":http-reconnect=true"); m.addOption(":network-caching=3000"); m.addOption(":http-user-agent=$BROWSER_UA") }
+        if (u.scheme == "http" || u.scheme == "https") { m.addOption(":http-reconnect=true"); m.addOption(":network-caching=20000"); m.addOption(":prefetch-buffer-size=131072"); m.addOption(":http-user-agent=$BROWSER_UA") }
         if (hls) hxHeaders.forEach { (k, v) ->
             if (k.equals("User-Agent", true)) m.addOption(":http-user-agent=$v")
             if (k.equals("Referer", true)) m.addOption(":http-referrer=$v")
